@@ -1,5 +1,108 @@
 import { db } from "@/server/db";
 
+export class GitHubRateLimitError extends Error {
+  public readonly resetAtMs: number;
+  public readonly endpoint: string;
+
+  constructor(resetAtMs: number, endpoint: string) {
+    super(`GitHub rate limit exceeded for ${endpoint}. Reset at ${new Date(resetAtMs).toISOString()}`);
+    this.name = "GitHubRateLimitError";
+    this.resetAtMs = resetAtMs;
+    this.endpoint = endpoint;
+  }
+}
+
+export class GitHubApiError extends Error {
+  public readonly status: number;
+  public readonly endpoint: string;
+
+  constructor(status: number, endpoint: string, message?: string) {
+    super(message ?? `GitHub API error ${status} for ${endpoint}`);
+    this.name = "GitHubApiError";
+    this.status = status;
+    this.endpoint = endpoint;
+  }
+}
+
+const GENERATED_FILE_PATTERNS = [
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  ".min.js",
+  "dist/",
+  "build/",
+  "node_modules/",
+  ".generated.",
+  ".d.ts",
+];
+
+function isGeneratedFile(filename: string): boolean {
+  return GENERATED_FILE_PATTERNS.some((pattern) => filename.includes(pattern));
+}
+
+export async function githubFetch(
+  url: string,
+  options: RequestInit = {},
+  maxRetries = 3,
+): Promise<Response> {
+  const endpoint = new URL(url).pathname;
+
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch(url, options);
+
+    if (response.ok) {
+      return response;
+    }
+
+    const status = response.status;
+    const retryAfter = response.headers.get("retry-after");
+    const rateLimitRemaining = response.headers.get("x-ratelimit-remaining");
+    const rateLimitReset = response.headers.get("x-ratelimit-reset");
+
+    const isRateLimited =
+      (status === 403 || status === 429) &&
+      (rateLimitRemaining === "0" || retryAfter !== null);
+
+    if (isRateLimited) {
+      let waitMs: number;
+
+      if (retryAfter !== null) {
+        waitMs = Math.max(0, parseInt(retryAfter, 10) * 1000);
+      } else if (rateLimitReset !== null) {
+        waitMs = Math.max(0, parseInt(rateLimitReset, 10) * 1000 - Date.now());
+      } else {
+        waitMs = 60_000;
+      }
+
+      waitMs += 1000;
+
+      if (waitMs <= 15_000) {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        continue;
+      }
+
+      const resetAtMs = Date.now() + waitMs;
+      throw new GitHubRateLimitError(resetAtMs, endpoint);
+    }
+
+    const isTransientServerError = [500, 502, 503, 504].includes(status);
+
+    if (isTransientServerError && attempt < maxRetries) {
+      const backoffMs = 1000 * Math.pow(2, attempt) + Math.random() * 500;
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+      continue;
+    }
+
+    const isClientError = status >= 400 && status < 500;
+
+    if (isClientError) {
+      throw new GitHubApiError(status, endpoint);
+    }
+
+    throw new GitHubApiError(status, endpoint);
+  }
+}
+
 export interface GitHubPullRequestFile {
   sha: string;
   filename: string;
@@ -83,7 +186,7 @@ export async function fetchGitHubRepos(
   const perPage = 100;
 
   while (true) {
-    const response = await fetch(
+    const response = await githubFetch(
       `https://api.github.com/user/repos?per_page=${perPage}&page=${page}&sort=updated`,
       {
         headers: {
@@ -92,10 +195,6 @@ export async function fetchGitHubRepos(
         },
       },
     );
-
-    if (!response.ok) {
-      throw new Error(`Failed to fetch GitHub repos: ${response.status}`);
-    }
 
     const data = (await response.json()) as GitHubRepo[];
     repos.push(...data);
@@ -112,7 +211,7 @@ export async function fetchPullRequests(
   repo: string,
   state: "open" | "closed" | "all" = "open",
 ): Promise<GitHubPullRequest[]> {
-  const response = await fetch(
+  const response = await githubFetch(
     `https://api.github.com/repos/${owner}/${repo}/pulls?state=${state}&per_page=30&sort=updated&direction=desc`,
     {
       headers: {
@@ -121,10 +220,6 @@ export async function fetchPullRequests(
       },
     },
   );
-
-  if (!response.ok) {
-    throw new Error(`GitHub API error: ${response.status}`);
-  }
 
   const pulls = (await response.json()) as GitHubPullRequest[];
 
@@ -143,7 +238,7 @@ export async function fetchPullRequest(
   repo: string,
   prNumber: number,
 ): Promise<GitHubPullRequest> {
-  const response = await fetch(
+  const response = await githubFetch(
     `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}`,
     {
       headers: {
@@ -152,10 +247,6 @@ export async function fetchPullRequest(
       },
     },
   );
-
-  if (!response.ok) {
-    throw new Error(`GitHub API error: ${response.status}`);
-  }
 
   return (await response.json()) as GitHubPullRequest;
 }
@@ -171,7 +262,7 @@ export async function fetchPullRequestFiles(
   const perPage = 100;
 
   while (true) {
-    const response = await fetch(
+    const response = await githubFetch(
       `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/files?per_page=${perPage}&page=${page}`,
       {
         headers: {
@@ -180,10 +271,6 @@ export async function fetchPullRequestFiles(
         },
       },
     );
-
-    if (!response.ok) {
-      throw new Error(`GitHub API error: ${response.status}`);
-    }
 
     const data = (await response.json()) as GitHubPullRequestFile[];
     files.push(...data);
