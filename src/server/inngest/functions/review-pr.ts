@@ -5,6 +5,7 @@ import {
   fetchPullRequest,
   fetchPullRequestFiles,
   getGitHubAccessToken,
+  GitHubRateLimitError,
 } from "@/server/services/github";
 import { matchesReviewSnapshot } from "@/server/services/review-snapshot";
 
@@ -33,6 +34,51 @@ async function markReviewFailed(reviewId: string, error: string) {
       activeKey: null,
     },
   });
+}
+
+async function fetchFilesWithRateLimitHandling(
+  step: any,
+  accessToken: string,
+  owner: string,
+  repo: string,
+  prNumber: number,
+): Promise<Awaited<ReturnType<typeof fetchPullRequestFiles>>> {
+  try {
+    return await step.run("fetch-pr-files", async () => {
+      return fetchPullRequestFiles(accessToken, owner, repo, prNumber);
+    });
+  } catch (error) {
+    if (error instanceof GitHubRateLimitError) {
+      await step.sleepUntil("wait-github-rate-limit", new Date(error.resetAtMs));
+      return await step.run("fetch-pr-files-retry", async () => {
+        return fetchPullRequestFiles(accessToken, owner, repo, prNumber);
+      });
+    }
+    throw error;
+  }
+}
+
+async function fetchPullRequestWithRateLimitHandling(
+  step: any,
+  accessToken: string,
+  owner: string,
+  repo: string,
+  prNumber: number,
+  stepName: string,
+): Promise<Awaited<ReturnType<typeof fetchPullRequest>>> {
+  try {
+    return await step.run(stepName, async () => {
+      return fetchPullRequest(accessToken, owner, repo, prNumber);
+    });
+  } catch (error) {
+    if (error instanceof GitHubRateLimitError) {
+      await step.sleepUntil("wait-github-rate-limit", new Date(error.resetAtMs));
+      return await step.run(`${stepName}-retry`, async () => {
+        return fetchPullRequest(accessToken, owner, repo, prNumber);
+      });
+    }
+    throw error;
+  }
 }
 
 export const reviewPR = inngest.createFunction(
@@ -180,17 +226,13 @@ export const reviewPR = inngest.createFunction(
       headSha: reviewSnapshot.headSha,
     };
 
-    // First check: make sure the PR still matches the queued snapshot.
-    const prBeforeFiles = await step.run(
+    const prBeforeFiles = await fetchPullRequestWithRateLimitHandling(
+      step,
+      accessToken,
+      owner,
+      repo,
+      prNumber,
       "fetch-pr-before-files",
-      async () => {
-        return fetchPullRequest(
-          accessToken,
-          owner,
-          repo,
-          prNumber,
-        );
-      },
     );
 
     if (!matchesReviewSnapshot(expectedSnapshot, prBeforeFiles)) {
@@ -204,27 +246,21 @@ export const reviewPR = inngest.createFunction(
       };
     }
 
-    // Fetch the changed files only after the first snapshot check.
-    const files = await step.run("fetch-pr-files", async () => {
-      return fetchPullRequestFiles(
-        accessToken,
-        owner,
-        repo,
-        prNumber,
-      );
-    });
+    const files = await fetchFilesWithRateLimitHandling(
+      step,
+      accessToken,
+      owner,
+      repo,
+      prNumber,
+    );
 
-    // Second check: detect changes that happened while files were fetched.
-    const prAfterFiles = await step.run(
+    const prAfterFiles = await fetchPullRequestWithRateLimitHandling(
+      step,
+      accessToken,
+      owner,
+      repo,
+      prNumber,
       "fetch-pr-after-files",
-      async () => {
-        return fetchPullRequest(
-          accessToken,
-          owner,
-          repo,
-          prNumber,
-        );
-      },
     );
 
     if (!matchesReviewSnapshot(expectedSnapshot, prAfterFiles)) {
@@ -238,6 +274,14 @@ export const reviewPR = inngest.createFunction(
       };
     }
 
+    const fileChanges = files.map((file) => ({
+      filename: file.filename,
+      status: file.status,
+      additions: file.additions,
+      deletions: file.deletions,
+      patch: file.patch,
+    }));
+
     const reviewResult = await step.run("generate-review", async () => {
       const currentReview = await db.review.findUnique({
         where: { id: reviewId },
@@ -248,16 +292,10 @@ export const reviewPR = inngest.createFunction(
         return null;
       }
 
-      return reviewCode(
-        reviewSnapshot.prTitle,
-        files.map((file) => ({
-          filename: file.filename,
-          status: file.status,
-          additions: file.additions,
-          deletions: file.deletions,
-          patch: file.patch,
-        })),
-      );
+      return reviewCode(reviewSnapshot.prTitle, fileChanges, {
+        enableChunking: true,
+        maxTokensPerChunk: 12000,
+      });
     });
 
     if (!reviewResult) {

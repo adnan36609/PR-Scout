@@ -228,6 +228,10 @@ describe("reviewPR Inngest function", () => {
     expect(mocks.reviewCode).toHaveBeenCalledWith(
       expectedSnapshot.prTitle,
       changedFiles,
+      {
+        enableChunking: true,
+        maxTokensPerChunk: 12000,
+      },
     );
 
     expect(mocks.updateReviewMany).toHaveBeenLastCalledWith(
