@@ -251,3 +251,154 @@ export function normalizeReviewSeverities(
     };
   });
 }
+
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+export interface ChunkedFileChange {
+  filename: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  patch?: string;
+  truncated?: boolean;
+}
+
+export interface ChunkResult {
+  files: ChunkedFileChange[];
+  skippedGeneratedCount: number;
+  estimatedTokens: number;
+}
+
+export function chunkPullRequestFiles(
+  files: ReviewFileChange[],
+  maxTokensPerChunk = 12000,
+): { chunks: ChunkResult[]; totalSkippedGenerated: number } {
+  const nonGeneratedFiles = files.filter((file) => !isGeneratedFile(file.filename));
+  const skippedGeneratedCount = files.length - nonGeneratedFiles.length;
+
+  if (nonGeneratedFiles.length === 0) {
+    return { chunks: [], totalSkippedGenerated: skippedGeneratedCount };
+  }
+
+  const chunks: ChunkResult[] = [];
+  let currentChunk: ChunkedFileChange[] = [];
+  let currentTokens = 0;
+
+  for (const file of nonGeneratedFiles) {
+    const patch = file.patch ?? "";
+    const fileDiffTokens = estimateTokens(
+      `### ${file.filename} (${file.status})\n\`\`\`diff\n${patch}\n\`\`\``,
+    );
+
+    const addedLines = file.patch ? getAddedLinesWithText(file.patch) : [];
+    const numberedLinesTokens = estimateTokens(
+      addedLines.map(({ line, text }) => `${line}: ${text}`).join("\n"),
+    );
+
+    const fileTokens = fileDiffTokens + numberedLinesTokens;
+
+    if (fileTokens > maxTokensPerChunk) {
+      if (currentChunk.length > 0) {
+        chunks.push({
+          files: currentChunk,
+          skippedGeneratedCount: 0,
+          estimatedTokens: currentTokens,
+        });
+        currentChunk = [];
+        currentTokens = 0;
+      }
+
+      if (file.patch) {
+        const truncatedPatch = truncatePatchAtTokenBudget(file.patch, maxTokensPerChunk);
+        const truncatedAddedLines = getAddedLinesWithText(truncatedPatch);
+        const truncatedDiffTokens = estimateTokens(
+          `### ${file.filename} (${file.status})\n\`\`\`diff\n${truncatedPatch}\n\`\`\``,
+        );
+        const truncatedNumberedTokens = estimateTokens(
+          truncatedAddedLines.map(({ line, text }) => `${line}: ${text}`).join("\n"),
+        );
+
+        chunks.push({
+          files: [
+            {
+              filename: file.filename,
+              status: file.status,
+              additions: file.additions,
+              deletions: file.deletions,
+              patch: truncatedPatch,
+              truncated: true,
+            },
+          ],
+          skippedGeneratedCount: 0,
+          estimatedTokens: truncatedDiffTokens + truncatedNumberedTokens,
+        });
+      }
+      continue;
+    }
+
+    if (currentTokens + fileTokens > maxTokensPerChunk && currentChunk.length > 0) {
+      chunks.push({
+        files: currentChunk,
+        skippedGeneratedCount: 0,
+        estimatedTokens: currentTokens,
+      });
+      currentChunk = [];
+      currentTokens = 0;
+    }
+
+    currentChunk.push({
+      filename: file.filename,
+      status: file.status,
+      additions: file.additions,
+      deletions: file.deletions,
+      patch: file.patch,
+    });
+    currentTokens += fileTokens;
+  }
+
+  if (currentChunk.length > 0) {
+    chunks.push({
+      files: currentChunk,
+      skippedGeneratedCount: 0,
+      estimatedTokens: currentTokens,
+    });
+  }
+
+  return { chunks, totalSkippedGenerated: skippedGeneratedCount };
+}
+
+function truncatePatchAtTokenBudget(patch: string, maxTokens: number): string {
+  const lines = patch.split(/\r?\n/);
+  let currentTokens = 0;
+  const result: string[] = [];
+
+  for (const line of lines) {
+    const lineTokens = estimateTokens(line);
+    if (currentTokens + lineTokens > maxTokens) {
+      result.push("[TRUNCATED: file exceeded token budget]");
+      break;
+    }
+    result.push(line);
+    currentTokens += lineTokens;
+  }
+
+  return result.join("\n");
+}
+
+const GENERATED_FILE_PATTERNS = [
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  ".min.js",
+  "dist/",
+  "build/",
+  "node_modules/",
+  ".generated.",
+  ".d.ts",
+];
+
+function isGeneratedFile(filename: string): boolean {
+  return GENERATED_FILE_PATTERNS.some((pattern) => filename.includes(pattern));
+}

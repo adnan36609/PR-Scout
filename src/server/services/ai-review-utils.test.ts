@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   calculateRiskScore,
+  chunkPullRequestFiles,
+  ChunkResult,
   deduplicateOverlappingFindings,
+  estimateTokens,
   getAddedLineNumbers,
   getAddedLinesWithText,
   normalizeReviewSeverities,
@@ -343,5 +346,108 @@ describe("calculateRiskScore", () => {
     expect(calculateRiskScore([makeComment({ severity: "medium" })])).toBe(35);
 
     expect(calculateRiskScore([makeComment({ severity: "low" })])).toBe(10);
+  });
+});
+
+describe("estimateTokens", () => {
+  it("estimates tokens as ceil(chars / 4)", () => {
+    expect(estimateTokens("")).toBe(0);
+    expect(estimateTokens("a")).toBe(1);
+    expect(estimateTokens("abcd")).toBe(1);
+    expect(estimateTokens("abcde")).toBe(2);
+    expect(estimateTokens("x".repeat(100))).toBe(25);
+  });
+});
+
+describe("chunkPullRequestFiles", () => {
+  function makeFile(
+    filename: string,
+    patch: string,
+    status = "modified",
+    additions = 1,
+    deletions = 1,
+  ): ReviewFileChange {
+    return { filename, status, additions, deletions, patch };
+  }
+
+  it("splits a 30-file diff into multiple bounded chunks", () => {
+    const files: ReviewFileChange[] = Array.from({ length: 30 }, (_, i) =>
+      makeFile(
+        `src/file${i}.ts`,
+        `@@ -1,100 +1,120 @@\n${Array.from({ length: 100 }, (_, j) => ` const line${j} = ${j};`).join("\n")}\n${Array.from({ length: 20 }, (_, j) => `+const added${j} = ${i}_${j};`).join("\n")}\n${Array.from({ length: 20 }, (_, j) => ` const more${j} = ${j};`).join("\n")}`,
+      ),
+    );
+
+    const { chunks, totalSkippedGenerated } = chunkPullRequestFiles(files, 8000);
+
+    expect(totalSkippedGenerated).toBe(0);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.length).toBeLessThanOrEqual(30);
+
+    for (const chunk of chunks) {
+      expect(chunk.estimatedTokens).toBeLessThanOrEqual(8000);
+    }
+
+    const allFiles = chunks.flatMap((c) => c.files);
+    expect(allFiles.length).toBe(30);
+  });
+
+  it("skips lockfiles and generated files while recording count", () => {
+    const files: ReviewFileChange[] = [
+      makeFile("src/main.ts", "@@ -1 +1 @@\n-old\n+new"),
+      makeFile("package-lock.json", "@@ -1 +1 @@\n-old\n+new"),
+      makeFile("pnpm-lock.yaml", "@@ -1 +1 @@\n-old\n+new"),
+      makeFile("yarn.lock", "@@ -1 +1 @@\n-old\n+new"),
+      makeFile("dist/bundle.min.js", "@@ -1 +1 @@\n-old\n+new"),
+      makeFile("build/output.js", "@@ -1 +1 @@\n-old\n+new"),
+      makeFile("src/generated.ts", "@@ -1 +1 @@\n-old\n+new"),
+      makeFile("node_modules/dep/index.js", "@@ -1 +1 @@\n-old\n+new"),
+      makeFile("types.d.ts", "@@ -1 +1 @@\n-old\n+new"),
+    ];
+
+    const { chunks, totalSkippedGenerated } = chunkPullRequestFiles(files, 10000);
+
+    expect(totalSkippedGenerated).toBe(7);
+    expect(chunks.length).toBe(1);
+    expect(chunks[0].files.length).toBe(2);
+    expect(chunks[0].files.map((f) => f.filename).sort()).toEqual([
+      "src/generated.ts",
+      "src/main.ts",
+    ]);
+  });
+
+  it("truncates a single huge file that exceeds token budget", () => {
+    const hugePatch = Array.from({ length: 5000 }, (_, i) => `+const line${i} = ${i};`).join("\n");
+    const files: ReviewFileChange[] = [
+      makeFile("src/huge.ts", hugePatch, "modified", 5000, 0),
+    ];
+
+    const { chunks, totalSkippedGenerated } = chunkPullRequestFiles(files, 5000);
+
+    expect(totalSkippedGenerated).toBe(0);
+    expect(chunks.length).toBe(1);
+    expect(chunks[0].files.length).toBe(1);
+    expect(chunks[0].files[0].truncated).toBe(true);
+    expect(chunks[0].files[0].patch).toContain("[TRUNCATED: file exceeded token budget]");
+    expect(chunks[0].estimatedTokens).toBeLessThanOrEqual(5000);
+  });
+
+  it("handles empty file list", () => {
+    const { chunks, totalSkippedGenerated } = chunkPullRequestFiles([], 10000);
+
+    expect(chunks).toHaveLength(0);
+    expect(totalSkippedGenerated).toBe(0);
+  });
+
+  it("handles only generated files", () => {
+    const files: ReviewFileChange[] = [
+      makeFile("package-lock.json", "@@ -1 +1 @@\n-old\n+new"),
+      makeFile("pnpm-lock.yaml", "@@ -1 +1 @@\n-old\n+new"),
+    ];
+
+    const { chunks, totalSkippedGenerated } = chunkPullRequestFiles(files, 10000);
+
+    expect(chunks).toHaveLength(0);
+    expect(totalSkippedGenerated).toBe(2);
   });
 });
